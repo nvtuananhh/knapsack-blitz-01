@@ -1,71 +1,33 @@
 #!/usr/bin/env python3
-"""0/1 Knapsack Blitz — exact optimal solver, CPU-time optimised.
-
-File interface (per the kit rules: standard input is closed and
-standard output is not read, so this program never touches them):
-the grader mounts one test file, /input/<id>.in, and this program
-writes its answers to /output/<id>.out, creating /output if needed.
-The two directories come from the sandbox's MAKEFUN_INPUT_DIR and
-MAKEFUN_OUTPUT_DIR when they are set (in a container they hold
-/input and /output themselves; on the process driver they hold the
-mounts' host directories); /input and /output are the fallbacks.
-
-Input batch format:
-    T
-    N W
-    w1 v1
-    ...
-    wN vN
-Output: one line per case, the maximum achievable total value within
-capacity W. Exact optimal integer only; no heuristics, no network,
-standard library only.
-
-Per-case adaptive strategy (after safe reductions only):
-  * structural special cases (all weights equal / all values equal /
-    value proportional to weight) -> greedy / bitset subset-sum.
-  * branch-and-bound with fractional-knapsack bound first everywhere:
-    measured 100-5000x faster than dense DP on random instances in
-    every regime (0.3 ms vs 740 ms at N=200 W=50k; 0.9 ms vs 4.3 s
-    at N=500 W=100k; 1.8 ms vs 1.9 s frontier at N=1000 W=1e6).
-    Node budget bounds the loss on adversarial correlated instances.
-  * fallbacks when the B&B budget is exhausted: dense DP by weight or
-    by value (list-comprehension inner loop, ~80 ns/element),
-    meet-in-the-middle for N <= 40, sparse Pareto-frontier DP last.
-"""
-
+# 0/1 knapsack, exact optimum. File interface (the kit rules: stdin is
+# closed, stdout is not read): read the single .in file in
+# MAKEFUN_INPUT_DIR (fallback /input), write <id>.out to
+# MAKEFUN_OUTPUT_DIR (fallback /output). Stdlib only.
+#
+# Per case: safe reductions, structural special cases, branch-and-bound
+# with a node cap, then the cheapest guaranteed DP / MITM / frontier.
+# The cap is the whole point. B&B is 100-5000x faster than dense DP on
+# random cases, but on correlated / tiny-value cases it can burn its
+# whole 1M-node budget (~0.8 s) where a DP over values or weights costs
+# 60-100 ms, so B&B only gets a short run when a cheap DP exists
+# (30k nodes), and a longer one (300k) only when every DP is dear.
+# Source is kept short on purpose: the grader pays ~0.27 ms of CPU per
+# KB of source to compile it on every invocation, net of the control.
 import os
 from bisect import bisect_right
 from itertools import accumulate
 
 
 def _reduce(items, W):
-    """Safe reductions only. Returns (free_value, kept_items).
-
-    NOTE: single-item "dominance" removal is NOT valid for 0/1 knapsack
-    (a dominated item can still belong to the optimum together with its
-    dominator, e.g. (1,10) dominates (2,9) yet both fit in W=3), so no
-    dominance filtering is done here.
-    """
-    free = 0
-    kept = []
-    for w, v in items:
-        if v <= 0:
-            continue
-        if w <= 0:
-            free += v
-            continue
-        if w > W:
-            continue
-        kept.append((w, v))
+    # Safe reductions only. Single-item dominance removal is NOT valid
+    # for 0/1 knapsack, so none is done.
+    free = sum(v for w, v in items if v > 0 and w <= 0)
+    kept = [(w, v) for w, v in items if v > 0 and 0 < w <= W]
     return free, kept
 
 
-def _dp_weight(items, W):
-    """Dense DP by weight. dp[w] = max value with weight <= w.
-
-    Inner loop is one list comprehension per item; zip(dp[wt:], dp)
-    pairs dp[wt+i] with dp[i] with no slice copies on the source side.
-    """
+def _dpw(items, W):
+    # Dense DP by weight: dp[w] = max value with weight <= w.
     dp = [0] * (W + 1)
     for wt, val in items:
         dp[wt:] = [a if a >= b + val else b + val
@@ -73,8 +35,8 @@ def _dp_weight(items, W):
     return dp[W]
 
 
-def _dp_value(items, sumV, W):
-    """DP by value. dp[v] = min weight achieving value v (INF if impossible)."""
+def _dpv(items, sumV, W):
+    # DP by value: dp[v] = min weight achieving value v.
     INF = W + 1
     dp = [INF] * (sumV + 1)
     dp[0] = 0
@@ -87,12 +49,8 @@ def _dp_value(items, sumV, W):
     return v
 
 
-def _frontier(items, W, convert_at=8192):
-    """Sparse Pareto DP, converting to dense DP if the frontier explodes.
-
-    Frontier is a list of (weight, value) sorted by weight with strictly
-    increasing value. Exact.
-    """
+def _frontier(items, W):
+    # Sparse Pareto DP; converts to dense DP if the frontier explodes.
     frontier = [(0, 0)]
     i = 0
     n = len(items)
@@ -104,28 +62,26 @@ def _frontier(items, W, convert_at=8192):
             continue
         merged = []
         a = b = 0
-        n_old = len(frontier)
-        n_new = len(cand)
-        while a < n_old and b < n_new:
+        no, nn = len(frontier), len(cand)
+        while a < no and b < nn:
             if frontier[a][0] <= cand[b][0]:
                 merged.append(frontier[a])
                 a += 1
             else:
                 merged.append(cand[b])
                 b += 1
-        if a < n_old:
+        if a < no:
             merged.extend(frontier[a:])
-        if b < n_new:
+        if b < nn:
             merged.extend(cand[b:])
         pruned = []
-        best_v = -1
+        best = -1
         for w, v in merged:
-            if v > best_v:
+            if v > best:
                 pruned.append((w, v))
-                best_v = v
+                best = v
         frontier = pruned
-        if len(frontier) > convert_at and i < n and n * W <= 120_000_000:
-            # Convert to dense DP by weight for the remaining items.
+        if len(frontier) > 8192 and i < n and n * W <= 120_000_000:
             dp = [0] * (W + 1)
             for w, v in frontier:
                 if v > dp[w]:
@@ -139,11 +95,9 @@ def _frontier(items, W, convert_at=8192):
 
 
 def _mitm(items, W):
-    """Meet-in-the-middle with Pareto-pruned subset frontiers."""
+    # Meet-in-the-middle with Pareto-pruned subset frontiers.
     n = len(items)
     half = n // 2
-    left = items[:half]
-    right = items[half:]
 
     def subsets(part):
         states = [(0, 0)]
@@ -151,42 +105,35 @@ def _mitm(items, W):
             states += [(w + wt, v + val) for (w, v) in states if w + wt <= W]
         states.sort(key=lambda x: (x[0], -x[1]))
         pruned = []
-        best_v = -1
+        best = -1
         for w, v in states:
-            if v > best_v:
+            if v > best:
                 pruned.append((w, v))
-                best_v = v
+                best = v
         return pruned
 
-    L = subsets(left)
-    R = subsets(right)
-    r_w = [w for w, _ in R]
-    r_v = [v for _, v in R]
+    L = subsets(items[:half])
+    R = subsets(items[half:])
+    rw = [w for w, _ in R]
+    rv = [v for _, v in R]
     best = 0
     for w, v in L:
-        j = bisect_right(r_w, W - w) - 1
-        if j >= 0:
-            tot = v + r_v[j]
-            if tot > best:
-                best = tot
+        j = bisect_right(rw, W - w) - 1
+        if j >= 0 and v + rv[j] > best:
+            best = v + rv[j]
     return best
 
 
-def _bab(items, W, node_limit=1_000_000):
-    """Branch-and-bound with fractional-knapsack bound (exact integer
-    arithmetic in the prune test, so no float rounding can prune the
-    optimum). Items sorted by value density. Returns best value, or
-    None if the node budget is exhausted (caller falls back)."""
+def _bab(items, W, cap):
+    # Branch-and-bound, fractional-knapsack bound, exact integer prune
+    # test (no float rounding can prune the optimum). Returns the best
+    # value, or None if the node cap is hit.
     items = sorted(items, key=lambda x: x[1] / x[0], reverse=True)
     n = len(items)
     ws = [w for w, _ in items]
     vs = [v for _, v in items]
-    pw = [0] * (n + 1)
-    pv = [0] * (n + 1)
-    for i in range(n):
-        pw[i + 1] = pw[i] + ws[i]
-        pv[i + 1] = pv[i] + vs[i]
-    # Greedy incumbent (density order).
+    pw = [0] + list(accumulate(ws))
+    pv = [0] + list(accumulate(vs))
     best = 0
     rem = W
     for i in range(n):
@@ -198,23 +145,21 @@ def _bab(items, W, node_limit=1_000_000):
     while stack:
         i, rem, cur = stack.pop()
         nodes += 1
-        if nodes > node_limit:
+        if nodes > cap:
             return None
         if i >= n or rem == 0:
             if cur > best:
                 best = cur
             continue
-        # Break item k: largest k with pw[k]-pw[i] <= rem.
         k = bisect_right(pw, pw[i] + rem, i + 1, n + 1) - 1
-        full_v = pv[k] - pv[i]
+        full = pv[k] - pv[i]
         if k < n:
             rem2 = rem - (pw[k] - pw[i])
-            # Prune if cur + full_v + vs[k]*rem2/ws[k] <= best.
-            if (cur + full_v) * ws[k] + vs[k] * rem2 <= best * ws[k]:
+            if (cur + full) * ws[k] + vs[k] * rem2 <= best * ws[k]:
                 if cur > best:
                     best = cur
                 continue
-        elif cur + full_v <= best:
+        elif cur + full <= best:
             if cur > best:
                 best = cur
             continue
@@ -225,17 +170,11 @@ def _bab(items, W, node_limit=1_000_000):
 
 
 def _special(items, W):
-    """Structural special cases. Returns answer or None.
-
-    * all weights equal  -> take highest values that fit (greedy optimal)
-    * all values equal   -> take lightest weights that fit (greedy optimal)
-    * value proportional to weight (v_i * w_0 == w_i * v_0) -> subset-sum
-      via C-speed bigint bitset; answer = v0 * max_weight // w0.
-    """
+    # All weights equal -> take top values that fit; all values equal
+    # -> take lightest weights; value proportional to weight -> subset
+    # sum via C-speed bigint bitset.
     w0, v0 = items[0]
-    same_w = True
-    same_v = True
-    prop = True
+    same_w = same_v = prop = True
     for w, v in items[1:]:
         if w != w0:
             same_w = False
@@ -247,8 +186,7 @@ def _special(items, W):
             break
     if same_w:
         vals = sorted((v for _, v in items), reverse=True)
-        tot = 0
-        cnt = 0
+        tot = cnt = 0
         for v in vals:
             if (cnt + 1) * w0 <= W:
                 tot += v
@@ -258,8 +196,7 @@ def _special(items, W):
         return tot
     if same_v:
         ws = sorted(w for w, _ in items)
-        tot = 0
-        used = 0
+        tot = used = 0
         for w in ws:
             if used + w <= W:
                 used += w
@@ -272,9 +209,17 @@ def _special(items, W):
         for w, _ in items:
             bits |= bits << w
         bits &= (1 << (W + 1)) - 1
-        s = bits.bit_length() - 1
-        return v0 * s // w0
+        return v0 * (bits.bit_length() - 1) // w0
     return None
+
+
+def _dense(items, W, tv):
+    # Cheapest guaranteed dense DP: by weight when n*W is the smaller
+    # table, else by value. Both branches are exact; the caller bounds
+    # the table size before calling.
+    if len(items) * W <= len(items) * tv:
+        return _dpw(items, W)
+    return _dpv(items, tv, W)
 
 
 def knapsack(items, W):
@@ -283,68 +228,35 @@ def knapsack(items, W):
     free, items = _reduce(items, W)
     if not items:
         return free
-    total_w = 0
-    total_v = 0
-    for w, v in items:
-        total_w += w
-        total_v += v
-    if total_w <= W:
-        return free + total_v
-
+    tw = sum(w for w, _ in items)
+    tv = sum(v for _, v in items)
+    if tw <= W:
+        return free + tv
     n = len(items)
     sp = _special(items, W)
     if sp is not None:
         return free + sp
-
-    cost_w = n * W
-    cost_v = n * total_v
-
-    # Branch-and-bound is 100-5000x faster than dense DP on random
-    # instances in every regime (measured: 0.3 ms vs 740 ms at N=200
-    # W=50k; 0.9 ms vs 4.3 s at N=500 W=100k; 1.8 ms vs 1.9 s frontier
-    # at N=1000 W=1e6), so it goes first everywhere. Its node budget
-    # bounds the loss on adversarial correlated instances, where the
-    # guaranteed fallbacks below take over.
-    ans = _bab(items, W)
+    cw, cv = n * W, n * tv
+    cap = 30000 if min(cw, cv) <= 2000000 else 300000
+    ans = _bab(items, W, cap)
     if ans is not None:
         return free + ans
     if n <= 40:
-        if min(cost_w, cost_v) <= 120_000_000:
-            if cost_w <= cost_v:
-                return free + _dp_weight(items, W)
-            return free + _dp_value(items, total_v, W)
+        if min(cw, cv) <= 120_000_000:
+            return free + _dense(items, W, tv)
         return free + _mitm(items, W)
-    if min(cost_w, cost_v) <= 400_000_000:
-        if cost_w <= cost_v:
-            return free + _dp_weight(items, W)
-        return free + _dp_value(items, total_v, W)
+    if min(cw, cv) <= 400_000_000:
+        return free + _dense(items, W, tv)
     return free + _frontier(items, W)
 
 
-def _find_input():
-    """Locate the test file the grader mounted.
-
-    The sandbox hands the input directory over as MAKEFUN_INPUT_DIR:
-    in a container that is /input itself, on the process driver it is
-    the mount's host directory. Without the variable, /input is the
-    directory, as the kit rules name it. /input holds exactly one
-    file, <id>.in; its stem is the test id and the answer file is
-    <id>.out in the output directory. If several .in files were ever
-    mounted, the first in sorted order wins, so the choice stays
-    deterministic.
-    """
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
-    if not names:
-        raise FileNotFoundError("no .in file mounted in " + in_dir)
-    stem = names[0][:-len(".in")]
-    return stem, os.path.join(in_dir, names[0])
-
-
 def solve():
-    case_id, in_path = _find_input()
-    with open(in_path, "rb") as fh:
-        data = list(map(int, fh.read().split()))
+    d = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    names = sorted(n for n in os.listdir(d) if n.endswith(".in"))
+    if not names:
+        raise FileNotFoundError("no .in file in " + d)
+    stem = names[0][:-3]
+    data = list(map(int, open(os.path.join(d, names[0]), "rb").read().split()))
     out = []
     if data:
         t = data[0]
@@ -353,14 +265,24 @@ def solve():
             n = data[idx]
             W = data[idx + 1]
             idx += 2
-            items = []
-            for _ in range(n):
-                items.append((data[idx], data[idx + 1]))
-                idx += 2
+            if n >= 100:
+                seg = data[idx:idx + 2 * n]
+                ws = seg[0::2]
+                vs = seg[1::2]
+                # Big all-fit batch: answer from C-level sums, no tuples.
+                if W > 0 and min(ws) >= 1 and min(vs) >= 0 and sum(ws) <= W:
+                    out.append(str(sum(vs)))
+                    idx += 2 * n
+                    continue
+                items = list(zip(ws, vs))
+            else:
+                items = [(data[idx + 2 * i], data[idx + 2 * i + 1])
+                         for i in range(n)]
+            idx += 2 * n
             out.append(str(knapsack(items, W)))
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, case_id + ".out"), "w") as fh:
+    o = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    os.makedirs(o, exist_ok=True)
+    with open(os.path.join(o, stem + ".out"), "w") as fh:
         if out:
             fh.write("\n".join(out) + "\n")
 
